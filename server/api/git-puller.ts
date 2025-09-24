@@ -29,10 +29,21 @@ export default defineEventHandler(async (event) => {
       );
       return { statusCode: 200 };
     } catch (error) {
-      throw createError({
-        statusCode: 400,
-        statusMessage: 'Error pulling from git',
-      });
+      try {
+        const gitPull = await $fetch(
+          `http://172.17.0.1:3002/update/${body.server}`,
+          {
+            method: 'GET',
+          }
+        );
+      return { statusCode: 200 };
+      } catch (error) {
+        
+        throw createError({
+          statusCode: 400,
+          statusMessage: 'Error pulling from git',
+        });
+      }
     }
   }
 
