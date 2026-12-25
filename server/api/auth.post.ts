@@ -1,92 +1,131 @@
-import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
+import { createError, defineEventHandler, isError, setHeader } from 'h3';
 import { z } from 'zod';
+import {
+  assertSameOrigin,
+  setSessionCookie,
+  signSessionToken,
+  verifyPassword,
+} from '../utils/auth';
+import { getTrustProxyConfig } from '../utils/config';
 import { executeQuery } from '../utils/db';
-
-const config = useRuntimeConfig();
-const saltRounds = 10;
+import { readJsonBody } from '../utils/http';
+import {
+  authAccountRateLimiter,
+  authGlobalAccountRateLimiter,
+  authIpRateLimiter,
+  getClientIp,
+} from '../utils/rateLimit';
 
 const AuthSchema = z.object({
-  username: z.string().toLowerCase(),
-  password: z.string().min(2),
+  username: z.string().trim().min(1).max(255).toLowerCase(),
+  password: z.string().min(1).max(128),
 });
 
-type AuthInput = z.infer<typeof AuthSchema>;
+interface UserAuthRow {
+  username: string;
+  email?: string | null;
+  password: string;
+}
+
+const SELECT_BY_EMAIL_SQL =
+  'SELECT username, email, password FROM users WHERE email = ? LIMIT 1';
+const SELECT_BY_USERNAME_SQL =
+  'SELECT username, password FROM users WHERE username = ? LIMIT 1';
 
 export default defineEventHandler(async (event) => {
-  const body = await readBody(event);
+  assertSameOrigin(event);
+
+  const trustProxy = getTrustProxyConfig(event);
+  const clientIp = getClientIp(event, trustProxy);
+
+  const ipLimit = authIpRateLimiter.check(clientIp);
+  if (!ipLimit.allowed) {
+    setHeader(event, 'Retry-After', ipLimit.retryAfterSeconds);
+    throw createError({
+      statusCode: 429,
+      statusMessage: 'Too many requests',
+    });
+  }
+
+  const body = await readJsonBody(event);
   const parsedBody = AuthSchema.safeParse(body);
 
   if (!parsedBody.success) {
     throw createError({
       statusCode: 400,
       statusMessage: 'Invalid input',
-      data: parsedBody.error.errors,
     });
   }
 
   const { username, password } = parsedBody.data;
+  const accountKey = `${clientIp}:${username}`;
+  const accountLimit = authAccountRateLimiter.check(accountKey);
+  if (!accountLimit.allowed) {
+    setHeader(event, 'Retry-After', accountLimit.retryAfterSeconds);
+    throw createError({
+      statusCode: 429,
+      statusMessage: 'Too many requests',
+    });
+  }
+
+  const globalAccountLimit = authGlobalAccountRateLimiter.check(username);
+  if (!globalAccountLimit.allowed) {
+    setHeader(event, 'Retry-After', globalAccountLimit.retryAfterSeconds);
+    throw createError({
+      statusCode: 429,
+      statusMessage: 'Too many requests',
+    });
+  }
 
   try {
     const isEmail = username.includes('@');
-    const type = isEmail ? 'email' : 'username';
+    const query = isEmail ? SELECT_BY_EMAIL_SQL : SELECT_BY_USERNAME_SQL;
 
-    const user = await executeQuery<any[]>(
-      `SELECT password FROM users WHERE ${type} = ?`,
-      [username]
-    );
+    const users = await executeQuery<UserAuthRow[]>(query, [username], event);
+    const row = Array.isArray(users) && users.length > 0 ? users[0] : null;
 
-    if (!user || user.length === 0) {
+    // Enforce exact code-point equality after trimming/lowercasing so MariaDB
+    // accent-insensitive collations cannot be abused to bypass per-account rate limits.
+    const matchedIdentifier = isEmail ? row?.email : row?.username;
+    const isExactMatch =
+      typeof matchedIdentifier === 'string' &&
+      matchedIdentifier.trim().toLowerCase() === username &&
+      typeof row?.username === 'string' &&
+      row.username.trim().length > 0;
+
+    const passwordHash = isExactMatch ? row?.password : null;
+    const isValid = await verifyPassword(password, passwordHash);
+
+    if (!isValid || !isExactMatch || !row) {
       throw createError({
         statusCode: 401,
         statusMessage: 'Invalid credentials',
       });
     }
 
-    const pass = await verifyPassword(password, user[0].password);
-
-    if (!pass) {
-      throw createError({
-        statusCode: 401,
-        statusMessage: 'Invalid credentials',
-      });
+    const canonicalUsername = row.username.trim().toLowerCase();
+    const token = signSessionToken(canonicalUsername, event);
+    authAccountRateLimiter.reset(accountKey);
+    authGlobalAccountRateLimiter.reset(username);
+    if (canonicalUsername !== username) {
+      authGlobalAccountRateLimiter.reset(canonicalUsername);
     }
-
-    const token = jwt.sign({ username }, config.JWT_SECRET, {
-      expiresIn: '10m',
-    });
-
-    setCookie(event, 'session_id', token, {
-      httpOnly: true,
-      sameSite: 'strict',
-    });
+    setSessionCookie(event, token);
 
     return {
       statusCode: 200,
+      username: canonicalUsername,
     };
-  } catch (error: any) {
-    console.error('Authentication error:', error);
+  } catch (error) {
+    if (isError(error)) {
+      throw error;
+    }
+
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    console.error('Authentication error:', message);
     throw createError({
-      statusCode: error.statusCode || 500,
-      statusMessage: error.message,
+      statusCode: 500,
+      statusMessage: 'Internal server error',
     });
   }
 });
-
-async function hashPassword(plainTextPassword: string) {
-  try {
-    const salt = await bcrypt.genSalt(saltRounds);
-    const hashedPassword = await bcrypt.hash(plainTextPassword, salt);
-    return hashedPassword;
-  } catch (error) {}
-}
-
-async function verifyPassword(
-  plainTextPassword: string,
-  hashedPassword: string
-) {
-  try {
-    const match = await bcrypt.compare(plainTextPassword, hashedPassword);
-    return match;
-  } catch (error) {}
-}

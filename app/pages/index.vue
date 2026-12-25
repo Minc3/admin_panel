@@ -1,19 +1,20 @@
 <template>
-  <div class="container">
+  <main class="container">
     <div class="login-container">
       <div class="login-card">
         <div class="login-header">
           <h1>Please sign in to continue</h1>
         </div>
 
-        <form @submit.prevent="handleLogin" class="login-form">
+        <form class="login-form" @submit.prevent="handleLogin">
           <div class="form-group">
-            <label for="username">Username</label>
+            <label for="username">Username or Email</label>
             <input
               id="username"
               v-model="loginForm.username"
               type="text"
-              placeholder="Enter your username"
+              autocomplete="username"
+              placeholder="Enter your username or email"
               required
               :disabled="isLoading"
             />
@@ -25,6 +26,7 @@
               id="password"
               v-model="loginForm.password"
               type="password"
+              autocomplete="current-password"
               placeholder="Enter your password"
               required
               :disabled="isLoading"
@@ -35,63 +37,61 @@
             {{ isLoading ? 'Signing In...' : 'Sign In' }}
           </button>
 
-          <p class="error-message" v-if="errorMsg">{{ errorMsg }}</p>
+          <p v-if="errorMsg" class="error-message" role="alert">
+            {{ errorMsg }}
+          </p>
         </form>
       </div>
     </div>
-  </div>
+  </main>
 </template>
 
-<script setup>
+<script setup lang="ts">
+const { login } = useAuth();
+
 const isLoading = ref(false);
 const errorMsg = ref('');
-
-const router = useRouter();
 
 const loginForm = reactive({
   username: '',
   password: '',
 });
 
-const { data: sessionData } = await useFetch('/api/session', {
-  // onResponseError: () => {
-  //   console.log('No active session found');
-  // },
-});
-
-watchEffect(() => {
-  if (sessionData.value) {
-    router.push('/dashboard');
+function getStatusCode(error: unknown): number | undefined {
+  if (typeof error === 'object' && error !== null) {
+    const err = error as { statusCode?: number; response?: { status?: number } };
+    return err.statusCode ?? err.response?.status;
   }
-});
+  return undefined;
+}
 
 const handleLogin = async () => {
+  if (isLoading.value) {
+    return;
+  }
+
+  const trimmedUsername = loginForm.username.trim();
+  if (!trimmedUsername || !loginForm.password) {
+    errorMsg.value = 'Please enter both username and password';
+    return;
+  }
+
   errorMsg.value = '';
   isLoading.value = true;
 
   try {
-    const response = await fetch('/api/auth', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        username: loginForm.username,
-        password: loginForm.password,
-      }),
-    });
-
-    if (response.status === 429) {
-      throw new Error('Rate limited. Please try again later');
+    await login(trimmedUsername, loginForm.password);
+    loginForm.password = '';
+    await navigateTo('/dashboard', { replace: true });
+  } catch (error: unknown) {
+    const status = getStatusCode(error);
+    if (status === 429) {
+      errorMsg.value = 'Rate limited. Please try again later';
+    } else if (status === 400 || status === 401) {
+      errorMsg.value = 'Authentication failed';
+    } else {
+      errorMsg.value = 'Failed to login. Please try again';
     }
-
-    if (!response.ok) {
-      throw new Error('Authentication failed');
-    }
-
-    router.push('/dashboard');
-  } catch (error) {
-    errorMsg.value = error.message || 'Failed to login. Please try again';
   } finally {
     isLoading.value = false;
   }
@@ -105,19 +105,11 @@ const handleLogin = async () => {
   width: 100%;
   margin: 0;
   padding: 0;
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: -1;
 }
 
 .login-container {
-  padding-top: 8%;
-  min-height: 100vh;
+  padding: 8vh 1rem 2rem;
   display: flex;
-  min-height: auto;
   justify-content: center;
 }
 
@@ -139,11 +131,6 @@ const handleLogin = async () => {
   color: #2c3e50;
   font-size: 1.8rem;
   margin-bottom: 0.5rem;
-}
-
-.login-header p {
-  color: #7f8c8d;
-  font-size: 0.9rem;
 }
 
 .form-group {
@@ -169,32 +156,6 @@ const handleLogin = async () => {
 
 .form-group input:focus {
   border-color: #3498db;
-}
-
-.form-options {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 1.5rem;
-}
-
-.remember-me {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  color: #7f8c8d;
-  font-size: 0.9rem;
-}
-
-.forgot-password {
-  color: #3498db;
-  text-decoration: none;
-  font-size: 0.9rem;
-  transition: color 0.2s;
-}
-
-.forgot-password:hover {
-  color: #2980b9;
 }
 
 .login-button {
